@@ -68,6 +68,11 @@ struct gw_reqbatch {
 
     /** Name of the grouping in the requests. Can be NULL. */
     char *rb_grouping;
+
+    /** List of struct gw_iostream. I/O streams currently running for this
+     * batch.
+     */
+    GList *rb_iostreams;
 };
 
 struct gw_iostream {
@@ -259,6 +264,7 @@ static struct gw_reqbatch *gw_reqbatch_new(struct gw_reqset *reqset,
     batch->rb_reqset = reqset;
     batch->rb_requests = NULL;
     batch->rb_size = 0;
+    batch->rb_iostreams = NULL;
 
     inserted = g_hash_table_insert(reqset->gr_batches, batch->rb_grouping,
                                    batch);
@@ -285,9 +291,9 @@ static void gw_reqbatch_requeue(struct gw_reqbatch *batch,
     batch->rb_requests = g_list_prepend(batch->rb_requests, req);
 }
 
-__attribute__((unused))
 static void gw_reqbatch_free(struct gw_reqbatch *batch)
 {
+    g_list_free(batch->rb_iostreams);
     g_list_free(batch->rb_requests);
     free(batch->rb_grouping);
     free(batch);
@@ -300,7 +306,37 @@ static struct gw_reqbatch *gw_reqbatch_find(struct gw_reqset *reqset,
                                req->gr_reqc->req->walloc->grouping);
 }
 
-__attribute__((unused))
+static struct gw_iostream *gw_iostream_new(struct gw_reqbatch *batch)
+{
+    struct gw_iostream *iostream = xmalloc(sizeof(*iostream));
+
+    iostream->ios_batch = batch;
+    batch->rb_iostreams = g_list_prepend(batch->rb_iostreams, iostream);
+    iostream->ios_devices = xcalloc(batch->rb_reqset->gr_n_media,
+                                    sizeof(*iostream->ios_devices));
+    iostream->ios_scheduled = NULL;
+
+    return iostream;
+}
+
+static void gw_iostream_free(struct gw_iostream *iostream)
+{
+    // This is O(N) but we should not have too many iostream in parallel?
+    iostream->ios_batch->rb_iostreams = g_list_remove(
+        iostream->ios_batch->rb_iostreams,
+        iostream
+    );
+    free(iostream->ios_devices);
+    free(iostream);
+}
+
+static struct gw_request *gw_iostream_next_req(struct gw_iostream *iostream)
+{
+    GList *next = g_list_first(iostream->ios_batch->rb_requests);
+
+    return next ? next->data : NULL;
+}
+
 static struct gw_request *gw_iostream_schedule_next(
     struct gw_iostream *iostream)
 {
@@ -310,9 +346,8 @@ static struct gw_request *gw_iostream_schedule_next(
     if (!next)
         return NULL;
 
-    iostream->ios_batch->rb_requests = g_list_remove_link(requests, next);
     iostream->ios_scheduled = next->data;
-    g_list_free(next);
+    iostream->ios_batch->rb_requests = g_list_delete_link(requests, next);
 
     return iostream->ios_scheduled;
 }
@@ -419,6 +454,7 @@ static int gw_remove_request(struct io_scheduler *io_sched,
     }
 
     iostream->ios_scheduled->gr_rm_epoch = io_sched->io_sched_hdl->epoch;
+    iostream->ios_scheduled->gr_iostream = iostream;
     gwsched->gws_delayed_remove = g_list_prepend(gwsched->gws_delayed_remove,
                                                  iostream->ios_scheduled);
     iostream->ios_scheduled = NULL;
@@ -481,6 +517,11 @@ static int gw_retry(struct io_scheduler *io_sched,
                     struct sub_request *sreq,
                     struct lrs_dev **dev)
 {
+    // TODO
+    // - remove device from iostream
+    // - how to detect io_streams which can be scheduled anymore due to
+    //   insufficient number of devices?
+
     return 0;
 }
 
@@ -501,23 +542,385 @@ static void gw_sched_manage_removed(struct gw_scheduler *gwsched,
             continue;
 
         delayed_rm = g_list_delete_link(delayed_rm, iter);
-        iostream = gw_find_iostream_by_reqc(gwsched->gws_io_streams,
-                                            req->gr_reqc);
+
+        iostream = req->gr_iostream;
         iostream->ios_batch->rb_size -=
             req->gr_reqc->req->walloc->media[0]->size;
-        iostream->ios_scheduled = NULL;
         gw_request_free(req);
     }
 
     gwsched->gws_delayed_remove = delayed_rm;
 }
 
+static GHashTable *gw_build_dev2iostream_index(struct io_scheduler *io_sched)
+{
+    struct gw_scheduler *gwsched = io_sched->private_data;
+    GHashTable *dev2iostream;
+
+    dev2iostream = g_hash_table_new(g_direct_hash, g_direct_equal);
+
+    glist_foreach(iter, gwsched->gws_io_streams) {
+        struct gw_iostream *iostream = iter->data;
+        ssize_t i;
+
+        for (i = 0; i < iostream->ios_batch->rb_reqset->gr_n_media; i++) {
+            struct lrs_dev *dev = iostream->ios_devices[i];
+            GList *iostreams = NULL;
+
+            if (!dev)
+                continue;
+
+            iostreams = g_hash_table_lookup(dev2iostream, dev);
+
+            // if iostreams is not in the table, it is NULL. NULL is considered
+            // an empty GList by g_list_prepend.
+            iostreams = g_list_prepend(iostreams, iostream);
+            g_hash_table_insert(dev2iostream, dev, iostreams);
+        }
+    }
+
+    return dev2iostream;
+}
+
+static GPtrArray *gw_build_free_device_list(struct io_scheduler *io_sched,
+                                            GHashTable *dev2iostream)
+{
+    GPtrArray *free_devices = g_ptr_array_new();
+    guint i;
+
+    for (i = 0; i < io_sched->devices->len; i++) {
+        struct lrs_dev *dev = io_sched->devices->pdata[i];
+        GList *iostreams;
+
+        iostreams = g_hash_table_lookup(dev2iostream, dev);
+        if (iostreams)
+            continue;
+
+        g_ptr_array_add(free_devices, dev);
+    }
+
+    return free_devices;
+}
+
+static int gw_remove_device(struct io_scheduler *io_sched,
+                            struct lrs_dev *device);
+
+static void gw_sched_manage_unusable_devices(struct io_scheduler *io_sched)
+{
+    GList *todo = NULL;
+    guint i;
+
+    for (i = 0; i < io_sched->devices->len; i++) {
+        struct lrs_dev *dev = io_sched->devices->pdata[i];
+
+        if (!dev_is_failed(dev))
+            continue;
+
+        todo = g_list_prepend(todo, dev);
+    }
+
+    glist_foreach(iter, todo)
+        gw_remove_device(io_sched, iter->data);
+}
+
+static void gw_sched_manage_retries(struct gw_scheduler *gwsched)
+{
+
+}
+
+static struct string_array tags_from_request(struct gw_request *req)
+{
+    return (struct string_array) {
+        .strings = req->gr_reqc->req->walloc->media[0]->tags,
+        .count = req->gr_reqc->req->walloc->media[0]->n_tags,
+    };
+}
+
+static bool medium_is_ready(struct gw_scheduler *gwsched,
+                            struct gw_iostream *iostream,
+                            size_t index)
+{
+    struct media_info *medium;
+    struct string_array tags;
+    struct gw_request *req;
+    bool compatible;
+
+    assert(iostream->ios_devices[index]);
+
+    medium = atomic_dev_medium_get(iostream->ios_devices[index]);
+    if (!medium)
+        return false;
+
+    req = gw_iostream_next_req(iostream);
+    /* This is called after removing the empty batches from the current streams.
+     * We should never get an empty stream here.
+     */
+    assert(req);
+
+    tags = tags_from_request(req);
+
+    compatible = medium_is_write_compatible(medium, NULL, &tags,
+                                            req->gr_reqc->req->walloc,
+                                            false);
+    lrs_medium_release(medium);
+    return compatible;
+}
+
+static void gw_sched_manage_empty_iostreams(struct gw_scheduler *gwsched)
+{
+    GHashTable *empty_batches = g_hash_table_new(g_direct_hash, g_direct_equal);
+
+    glist_foreach_safe(iter, gwsched->gws_io_streams) {
+        struct gw_iostream *iostream = iter->data;
+
+        if (gw_iostream_next_req(iostream))
+            continue;
+
+        g_hash_table_insert(empty_batches, iostream->ios_batch,
+                            iostream->ios_batch);
+        gwsched->gws_io_streams = g_list_delete_link(gwsched->gws_io_streams,
+                                                     iter);
+        gw_iostream_free(iostream);
+    }
+
+    ghashtable_foreach(key, value, empty_batches) {
+        struct gw_reqbatch *batch = value;
+
+        g_hash_table_remove(batch->rb_reqset->gr_batches, batch->rb_grouping);
+        gw_reqbatch_free(batch);
+    }
+
+    g_hash_table_destroy(empty_batches);
+}
+
+static void gw_iostream_remove(struct gw_scheduler *gwsched,
+                               struct gw_iostream *iostream)
+{
+    GList *link = g_list_first(iostream->ios_batch->rb_iostreams);
+    struct gw_iostream *to_remove = NULL;
+
+    // Do not remove \p iostream as it currently used by the caller.
+    while (link && link->data == iostream)
+        link = link->next;
+
+    assert(link);
+
+    to_remove = link->data;
+    gwsched->gws_io_streams = g_list_remove(
+        gwsched->gws_io_streams,
+        to_remove
+    );
+
+    // We don't have anything to do with devices here since this function
+    // is called early in the scheduling procedure. Devices not associated
+    // to any I/O stream will be considered free for scheduling.
+    gw_iostream_free(to_remove);
+}
+
+static void gw_sched_remove_superfluous_iostreams(struct gw_scheduler *gwsched)
+{
+
+    glist_foreach_safe(iter, gwsched->gws_io_streams) {
+        struct gw_iostream *iostream = iter->data;
+        size_t n_iostreams;
+        size_t n_reqs;
+
+        n_reqs = g_list_length(iostream->ios_batch->rb_requests);
+        if (n_reqs == 0)
+            /* Ignore empty batches as this is handled in
+             * gw_sched_manage_empty_iostreams
+             */
+            continue;
+
+        n_iostreams = g_list_length(iostream->ios_batch->rb_iostreams);
+
+        while (n_reqs < n_iostreams) {
+            gw_iostream_remove(gwsched, iostream);
+            n_iostreams--;
+        }
+    }
+}
+
+static void gw_sched_manage_current_iostreams(struct io_scheduler *io_sched,
+                                              GPtrArray *free_devices)
+{
+    struct gw_scheduler *gwsched = io_sched->private_data;
+
+    glist_foreach(iter, gwsched->gws_io_streams) {
+        struct gw_iostream *iostream = iter->data;
+        guint n_media = iostream->ios_batch->rb_reqset->gr_n_media;
+        guint i;
+
+        for (i = 0; i < n_media; i++) {
+            struct lrs_dev *dev;
+            int rc;
+
+            if (iostream->ios_devices[i]) {
+                if (medium_is_ready(gwsched, iostream, i))
+                    continue;
+
+                /* Put this device back in the free device list to reschedule
+                 * I/O on it.
+                 */
+                g_ptr_array_add(free_devices, iostream->ios_devices[i]);
+                iostream->ios_devices[i] = NULL;
+            }
+
+            /* This may allocate a new medium */
+            rc = find_write_device(io_sched, free_devices,
+                                   iostream->ios_scheduled->gr_reqc,
+                                   &dev, i, false);
+            if (rc || !dev)
+                /* We won't be able to schedule this I/O stream on this
+                 * iteration. No need to try and schedule the other devices.
+                 * XXX we could remove this iostream and reuse the devices for
+                 * this scheduling iteration.
+                 */
+                break;
+
+            io_sched->devices->pdata[i] = dev;
+            g_ptr_array_remove(free_devices, dev);
+        }
+    }
+}
+
+static struct gw_iostream *gw_schedule_new_iostream(
+    struct io_scheduler *io_sched,
+    size_t n_free_devices)
+{
+    struct gw_scheduler *gwsched = io_sched->private_data;
+    struct gw_reqbatch *to_split = NULL;
+    struct gw_reqbatch *best = NULL;
+
+    ghashtable_foreach(key, value, gwsched->gws_reqsets) {
+        struct gw_reqset *reqset = value;
+
+        // XXX this does not handle cases where we can't schedule the request.
+        // For instance, we may want a media with specific tags that can't be
+        // loaded in the available drives. This is a difficult problem, sweep
+        // it under the carpet for now...
+        if (reqset->gr_n_media > n_free_devices)
+            continue;
+
+        ghashtable_foreach(key, value, reqset->gr_batches) {
+            struct gw_reqbatch *batch = value;
+
+            if (g_list_length(batch->rb_iostreams) == 0) {
+                best = batch;
+                break;
+            }
+
+            if (batch->rb_size <= gwsched->gws_config.min_size_before_split)
+                continue;
+
+            to_split = batch;
+        }
+        if (best)
+            break;
+    }
+
+    return gw_iostream_new(best ? best : to_split);
+}
+
+static void gw_schedule_new_iostreams(struct io_scheduler *io_sched,
+                                      GPtrArray *free_devices)
+{
+    struct gw_scheduler *gwsched = io_sched->private_data;
+    size_t n_free_devices = free_devices->len;
+    struct gw_iostream *iostream;
+
+    do {
+        iostream = gw_schedule_new_iostream(io_sched, n_free_devices);
+
+        n_free_devices -= iostream->ios_batch->rb_reqset->gr_n_media;
+        gwsched->gws_io_streams = g_list_prepend(gwsched->gws_io_streams,
+                                                 iostream);
+
+    } while (iostream != NULL && n_free_devices > 0);
+}
+
+static struct gw_request *gw_schedule_next_req(struct gw_scheduler *gwsched,
+                                               GList *ready_iostreams)
+{
+    // We don't really care which iostream we pick from first. As long as some
+    // iostreams are ready, peek_request will be called. Once we cannot
+    // schedule more requests on a stream, it won't be in the ready_iostreams
+    // list and we will go to the next one.
+    GList *first = g_list_first(ready_iostreams);
+    struct gw_iostream *iostream;
+
+    if (!first)
+        /* Nothing to do for now */
+        return NULL;
+
+    iostream = first->data;
+
+    return iostream->ios_scheduled;
+}
+
+static struct gw_request *gw_iostreams_schedule_next(struct gw_scheduler *gwsched)
+{
+    GList *ready_iostreams = NULL;
+    struct gw_request *req;
+
+    glist_foreach(iter, gwsched->gws_io_streams) {
+        struct gw_iostream *iostream = iter->data;
+        bool stream_ready = true;
+        ssize_t i;
+
+        if (iostream->ios_scheduled)
+            // XXX not sure whether this can happen in practice
+            continue;
+
+        for (i = 0; i < iostream->ios_batch->rb_reqset->gr_n_media; i++)
+            stream_ready &= (
+                (iostream->ios_devices[i] != NULL) &&
+                dev_is_sched_ready(iostream->ios_devices[i])
+            );
+
+        /* Some I/O stream may not be ready yet depending on pending I/O
+         * and the possibility to schedule new requests right now.
+         */
+        if (!stream_ready)
+            continue;
+
+        req = gw_iostream_schedule_next(iostream);
+        /* At this point, we expect any iostream still in the list to have
+         * requests to schedule.
+         */
+        assert(req);
+
+        ready_iostreams = g_list_prepend(ready_iostreams, iostream);
+    }
+
+    req = gw_schedule_next_req(gwsched, ready_iostreams);
+    g_list_free(ready_iostreams);
+
+    return req;
+}
+
 static int gw_peek_request(struct io_scheduler *io_sched,
                            struct req_container **reqc)
 {
     struct gw_scheduler *gwsched = io_sched->private_data;
+    GHashTable *dev2iostream;
+    GPtrArray *free_devices;
+    struct gw_request *next;
 
     gw_sched_manage_removed(gwsched, io_sched->io_sched_hdl->epoch);
+    gw_sched_remove_superfluous_iostreams(gwsched);
+    gw_sched_manage_unusable_devices(io_sched);
+    gw_sched_manage_retries(gwsched);
+    gw_sched_manage_empty_iostreams(gwsched);
+
+    dev2iostream = gw_build_dev2iostream_index(io_sched);
+    free_devices = gw_build_free_device_list(io_sched, dev2iostream);
+
+    gw_schedule_new_iostreams(io_sched, free_devices);
+    gw_sched_manage_current_iostreams(io_sched, free_devices);
+
+    next = gw_iostreams_schedule_next(gwsched);
+    *reqc = next->gr_reqc;
 
     return 0;
 }
